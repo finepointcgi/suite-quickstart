@@ -1,0 +1,209 @@
+# The whole suite on one machine, with one sign-in: Keycloak, one PostgreSQL, Keel's vault, and the six apps.
+# A quickstart for trying the suite and for development: plain HTTP on *.localhost names, no TLS. For production, follow
+# each app's own deployment guide (they keep their hardening: TLS, secrets files, read-only containers, network split).
+#
+#   ./setup.sh                      once: secrets, the realm and your administrator
+#   docker compose up -d --build    builds the apps from the sibling folders (../Workbench, ../ByteBench, ../Keel-PLM…)
+#
+# Every app and your browser reach the sign-in service at the same address, http://id.localhost:18080: browsers resolve
+# *.localhost to this computer, and containers are pointed at the host through extra_hosts, so token issuers always match.
+name: suite
+
+x-idp-host: &idp-host
+  extra_hosts: ["id.localhost:host-gateway"]
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment: { POSTGRES_PASSWORD: "${PG_SUPERUSER_PASSWORD:?run ./setup.sh first}" }
+    command: ["-c", "max_connections=300"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./generated/00-databases.sql:/docker-entrypoint-initdb.d/00-databases.sql:ro
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U postgres -d keel"], interval: 5s, retries: 30 }
+    restart: unless-stopped
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.4
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: "${KEYCLOAK_ADMIN_PASSWORD:?run ./setup.sh first}"
+      KC_HOSTNAME: http://id.localhost:18080
+      KC_HEALTH_ENABLED: "true"
+    ports: ["18080:8080"]
+    volumes:
+      - ./generated/suite-realm.json:/opt/keycloak/data/import/suite-realm.json:ro
+      - keycloakdata:/opt/keycloak/data/h2
+    depends_on: { init: { condition: service_completed_successfully } }
+    restart: unless-stopped
+
+  # One-off: Keel's audit checkpoint key, and ownership of Keycloak's data folder.
+  init:
+    image: alpine/openssl:latest
+    entrypoint: ["/bin/sh", "-c", "test -f /keys/checkpoint-signing.pem || openssl ecparam -name prime256v1 -genkey -noout -out /keys/checkpoint-signing.pem; chmod 0644 /keys/checkpoint-signing.pem; chown -R 1000:0 /kc"]
+    volumes: [keelkeys:/keys, keycloakdata:/kc]
+
+  # ---- Keel PLM (its published image; quickstart settings from Keel's deploy/quickstart)
+  keel-vault:
+    image: chrislusf/seaweedfs:4.47
+    command: ["mini", "-dir=/data", "-s3.config=/etc/seaweedfs/s3.json", "-bucket=keel-vault", "-admin.ui=false",
+              "-master.volumeSizeLimitMB=256", "-master.telemetry=false"]
+    volumes:
+      - keelvault:/data
+      - ./generated/s3.json:/etc/seaweedfs/s3.json:ro
+    restart: unless-stopped
+  keel-migrate:
+    image: &keel ${KEEL_IMAGE:-ghcr.io/finepointcgi/keel-plm:latest}
+    command: ["--migrate"]
+    environment:
+      Keel__Database__MigratorConnectionString: "Host=postgres;Database=keel;Username=keel_migrator;Password=${KEEL_PG_MIGRATOR_PASSWORD}"
+      Keel__Database__AppConnectionString: "Host=postgres;Database=keel;Username=keel_app;Password=${KEEL_PG_APP_PASSWORD}"
+    depends_on: { postgres: { condition: service_healthy } }
+    restart: "no"
+  keel:
+    <<: *idp-host
+    image: *keel
+    ports: ["5103:8080"]
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      Keel__Database__AppConnectionString: "Host=postgres;Database=keel;Username=keel_app;Password=${KEEL_PG_APP_PASSWORD};Maximum Pool Size=40"
+      Keel__Auth__Authority: http://id.localhost:18080/realms/suite
+      Keel__Auth__RequireHttpsMetadata: "false"
+      Keel__Auth__WebClientId: keel-web
+      Keel__Auth__WebClientSecret: "${KEEL_CLIENT_SECRET}"
+      Keel__Security__RequireFips: "false"
+      Keel__Vault__ServiceUrl: http://keel-vault:8333
+      Keel__Vault__AccessKey: "${KEEL_VAULT_ACCESS_KEY}"
+      Keel__Vault__SecretKey: "${KEEL_VAULT_SECRET_KEY}"
+      Keel__Vault__Bucket: keel-vault
+      Keel__Vault__ServerSideEncryption: "false"
+      Keel__Vault__Scanning__Mode: Disabled
+      Keel__Vault__Scanning__AcknowledgeUnscannedUploads: "true"
+      Keel__Audit__CheckpointPrivateKeyPath: /keys/checkpoint-signing.pem
+      Keel__Audit__CheckpointInterval: "00:05:00"
+    volumes: [keelkeys:/keys:ro]
+    depends_on:
+      keel-migrate: { condition: service_completed_successfully }
+      init: { condition: service_completed_successfully }
+      keel-vault: { condition: service_started }
+      keycloak: { condition: service_started }
+    restart: unless-stopped
+
+  # ---- Workbench (ERP, timesheets, contracts, billing)
+  workbench:
+    <<: *idp-host
+    build: { context: ../Workbench, target: runtime }
+    image: suite/workbench:local
+    ports: ["5101:8080"]
+    environment:
+      # Development: Workbench rightly refuses Production on plain HTTP (it checks for an HTTPS identity provider, TLS and
+      # encrypted keys). In Development it also seeds sample projects and people to look around with.
+      ASPNETCORE_ENVIRONMENT: Development
+      Database__Provider: PostgreSQL
+      Database__MigrateOnStartup: "true"
+      ConnectionStrings__Workbench: "Host=postgres;Database=workbench;Username=workbench;Password=${WORKBENCH_PG_PASSWORD}"
+      Notifications__PublicBaseUrl: http://workbench.localhost:5101
+      Authentication__Oidc__Authority: http://id.localhost:18080/realms/suite
+      Authentication__Oidc__ClientId: workbench
+      Authentication__Oidc__ClientSecret: "${WORKBENCH_CLIENT_SECRET}"
+      Authentication__Oidc__RequireHttpsMetadata: "false"
+      Authentication__Admins__0: "${SUITE_ADMIN_EMAIL}"
+      Email__Mode: Pickup
+    volumes: [workbenchdata:/data]
+    depends_on: { postgres: { condition: service_healthy }, keycloak: { condition: service_started } }
+    restart: unless-stopped
+
+  # ---- ByteBench (issues, git hosting, CI)
+  bytebench:
+    <<: *idp-host
+    build: { context: ../ByteBench }
+    image: suite/bytebench:local
+    ports: ["5102:8080"]
+    environment:
+      PublicBaseUrl: http://bytebench.localhost:5102
+      Ci__Enabled: "false"
+      Authentication__Oidc__Providers__0__Name: suite
+      Authentication__Oidc__Providers__0__DisplayName: Company sign-in
+      Authentication__Oidc__Providers__0__Type: Oidc
+      Authentication__Oidc__Providers__0__Authority: http://id.localhost:18080/realms/suite
+      Authentication__Oidc__Providers__0__ClientId: bytebench
+      Authentication__Oidc__Providers__0__ClientSecret: "${BYTEBENCH_CLIENT_SECRET}"
+      Authentication__Oidc__Providers__0__RequireHttpsMetadata: "false"
+      Authentication__Oidc__Providers__0__TrustEmailVerified: "true"
+      Authentication__Oidc__Providers__0__AdminGroups__0: suite-admins
+    volumes:
+      - bytebenchdb:/data/db
+      - bytebenchrepos:/data/repos
+      - bytebenchkeys:/data/keys
+    depends_on: { keycloak: { condition: service_started } }
+    restart: unless-stopped
+
+  # ---- Meridian (SysML modeling, requirements, traceability)
+  meridian:
+    <<: *idp-host
+    build: { context: ../meridian }
+    image: suite/meridian:local
+    ports: ["5104:8080"]
+    environment:
+      ConnectionStrings__Meridian: "Host=postgres;Database=meridian;Username=meridian;Password=${MERIDIAN_PG_PASSWORD}"
+      Meridian__PublicUrl: http://meridian.localhost:5104
+      Meridian__KeysPath: /data/keys
+      Meridian__Security__AllowRegistration: "false"
+      Meridian__Admins: "${SUITE_ADMIN_USER}"
+      Meridian__Sso__Providers__0__Name: suite
+      Meridian__Sso__Providers__0__DisplayName: Company sign-in
+      Meridian__Sso__Providers__0__Authority: http://id.localhost:18080/realms/suite
+      Meridian__Sso__Providers__0__ClientId: meridian
+      Meridian__Sso__Providers__0__ClientSecret: "${MERIDIAN_CLIENT_SECRET}"
+      Meridian__Sso__Providers__0__RequireHttpsMetadata: "false"
+    volumes: [meridiandata:/data]
+    depends_on: { postgres: { condition: service_healthy }, keycloak: { condition: service_started } }
+    restart: unless-stopped
+
+  # ---- Hearth (AI assistant; add a model server in its settings)
+  hearth:
+    <<: *idp-host
+    build: { context: ../hearth }
+    image: suite/hearth:local
+    ports: ["5105:8080"]
+    shm_size: "1gb"
+    environment:
+      Hearth__Oidc__Authority: http://id.localhost:18080/realms/suite
+      Hearth__Oidc__ClientId: hearth
+      Hearth__Oidc__ClientSecret: "${HEARTH_CLIENT_SECRET}"
+      Hearth__Oidc__RequireHttpsMetadata: "false"
+      Hearth__Oidc__OwnerUser: "${SUITE_ADMIN_USER}"
+      Hearth__Oidc__DisplayName: Company sign-in
+    volumes: [hearthdata:/data]
+    depends_on: { keycloak: { condition: service_started } }
+    restart: unless-stopped
+
+  # ---- Night Owl dashboard (scan results; scans run with the CLI)
+  nightowl:
+    <<: *idp-host
+    build: { context: ../Night-Owl }
+    image: suite/nightowl:local
+    ports: ["5106:8080"]
+    environment:
+      NIGHTOWL_OIDC_AUTHORITY: http://id.localhost:18080/realms/suite
+      NIGHTOWL_OIDC_CLIENT_ID: nightowl
+      NIGHTOWL_OIDC_CLIENT_SECRET: "${NIGHTOWL_CLIENT_SECRET}"
+      NIGHTOWL_OIDC_REQUIRE_HTTPS_METADATA: "false"
+      NIGHTOWL_OIDC_GROUP: appsec
+    volumes: [nightowldata:/data]
+    depends_on: { keycloak: { condition: service_started } }
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  keycloakdata:
+  keelkeys:
+  keelvault:
+  workbenchdata:
+  bytebenchdb:
+  bytebenchrepos:
+  bytebenchkeys:
+  meridiandata:
+  hearthdata:
+  nightowldata:
